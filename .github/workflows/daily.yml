@@ -100,7 +100,8 @@ jobs:
           set -euo pipefail
           F="state/wb_token.enc"
           if [ ! -f "$F" ]; then echo "无状态文件，跳过"; exit 0; fi
-          if git diff --quiet -- "$F"; then echo "状态未变化，跳过"; exit 0; fi
+          # 注意：新生成的文件是 untracked，git diff 看不到，必须用 status
+          if [ -z "$(git status --porcelain -- "$F")" ]; then echo "状态未变化，跳过"; exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add "$F"
