@@ -75,45 +75,60 @@ WorkBuddy 日报 09-28 · 签到✅          ← 卡片标题栏（成功绿色 
 
 ### 1. 注入凭证
 
-云端没有本机登录态，凭证由本机脚本导出后写入仓库 Secret：
+> **2026-12 起方案已更换。** 旧脚本 `inject_secrets.py` 失效原因：桌面端从 2026-11 中起
+> 把 `accessToken` / `refreshToken` 存成 AES-GCM 加密信封
+> （`{"$wbEncrypted":1,"envelope":...}`），密钥不在磁盘上、也不由 uid/MachineGuid 等
+> 可推导值生成，**离线解不开**。
+
+现在用 `scripts/wb_grab_token.py` 从**运行中的客户端内存**里只读抓取令牌
+（`ReadProcessMemory`，不注入、不挂钩、不改客户端），再用 refreshToken 换一对最新的：
 
 ```bash
-# 需要 GitHub CLI（gh auth login），或设置 GH_TOKEN 环境变量
-python scripts/inject_secrets.py --repo WenQQ6/auto-signin
+# 客户端保持登录并运行着，然后把令牌写进仓库 Secret
+python scripts/wb_grab_token.py --repo WenQQ6/auto-signin --pat <有 Secrets 写权限的 PAT>
 
-# 想顺手把飞书 webhook 也写进去
-python scripts/inject_secrets.py --repo WenQQ6/auto-signin \
-    --feishu-webhook https://open.feishu.cn/open-apis/bot/v2/hook/xxxx
-# 机器人开了「签名校验」就再加 --feishu-secret <密钥>
+# 只想验证、不写 GitHub
+python scripts/wb_grab_token.py --scan-only
 ```
 
 写入的 Secret：
 
 | Secret | 说明 |
 |---|---|
-| `WB_ACCESS_TOKEN` | 兜底用的访问令牌 |
-| `WB_REFRESH_TOKEN` | 主用：每次运行前用它换新 token |
-| `WB_USER_ID` | 请求头 `X-User-Id` |
+| `WB_ACCESS_TOKEN` | 兜底用的访问令牌（约 28 天） |
+| `WB_REFRESH_TOKEN` | 主用：每次运行前用它换新 token（约 30 天） |
+| `WB_USER_ID` | 请求头 `X-User-Id`，取自 JWT 的 `sub` |
+| `WB_STATE_KEY` | 加密滚动令牌文件的密钥（openssl AES-256-CBC） |
 | `FEISHU_WEBHOOK` | 飞书自定义机器人 webhook 地址（含 token，本身即敏感值） |
 | `FEISHU_SECRET` | 飞书签名校验密钥；未开签名校验则不需要 |
 
 `workbuddy-desktop.info` 和任何明文 token **都不进仓库**（见 `.gitignore`）。
 飞书 webhook 地址同样按敏感值处理：它被登记进脱敏表，日志里只会看到 `<REDACTED>`。
 
-### 2. 令牌续期（本方案的重点）
+### 2. 令牌续期与自持链（本方案的重点）
 
-实测（2026-09-28）`POST /v2/plugin/auth/token/refresh` **用同一枚 refreshToken 可反复换取新 token，
-服务端不会立即作废旧值**。因此：
+实测（2026-12-14）三点：
+
+1. `POST /v2/plugin/auth/token/refresh` 会**轮换** refreshToken，每次返回新的；
+2. 旧令牌**不会立即吊销**（复跑仍 200），所以某次回写失败不会当场把链弄断；
+3. 但旧令牌的**到期时间不会延长** —— 只用一个固定 refreshToken，30 天后必然断。
+
+因此每次续期成功后，脚本会把新的一对令牌加密写进 `state/wb_token.enc`：
 
 ```
-每次运行 → 先用 refreshToken 换新 accessToken
-        → 换失败（4xx/网络）才回落到仓库里的 accessToken 兜底
+读取滚动状态（仓库文件） → 用其中的 refreshToken 换新
+        ↓ 失败
+回落到 Secret 里的 refreshToken → 再失败才用 Secret 的 accessToken
+        ↓ 成功
+openssl AES-256-CBC 加密写回 state/wb_token.enc → 工作流用 GITHUB_TOKEN 提交
 ```
 
-好处是 **不需要本机常开**，而且不影响你桌面端已登录的状态。
+加密密钥在 `WB_STATE_KEY`，仓库里只有密文（`Salted__` 开头，不含 JWT 明文）。
+工作流只需要自带的 `GITHUB_TOKEN`（`contents: write`）就能提交，
+**不需要额外 PAT**，也就没有「PAT 过期导致链断」的问题。
 
-但 token 本身仍有约 60 天硬有效期，所以建议**每一两个月在本机重跑一次
-`inject_secrets.py`** 兜底。
+好处是 **不需要本机常开**，也不影响桌面端已登录的状态；只要每天跑成功一次，链条就无限延续。
+只有客户端长期未登录、或连续 30 天没跑成，才需要重新执行一次 `wb_grab_token.py`。
 
 ---
 
@@ -233,13 +248,14 @@ GitHub 官方文档写的是**公开仓库**才会因 60 天无活动被自动�
 本仓库是 private，按文档不受限制；但社区多次报告该限制在私有仓库上也触发过，
 而且失败是**静默的**（不报错、不通知，只会发现签到没了）。
 
-本任务尤其容易中招：脚本只读仓库、从不回写任何文件，仓库会长期零活动。
-因此加了 `keepalive.yml`，**每月 1 日**自动产生一次空提交，保证仓库始终有活动。
+本任务尤其容易中招：脚本几乎不回写仓库。因此加了 `keepalive.yml`，**每月 1 日**自动产生一次空提交。
+（2026-12 起 `daily.yml` 每天会提交一次加密的令牌状态文件，本身也算活动，keepalive 保留作双保险。）
 
 > `keepalive.yml` 不读取任何 Secret，权限只有 `contents: write`；
-> 持有凭证的 `daily.yml` 是 `contents: read` + `actions: read`。
+> 持有凭证的 `daily.yml` 是 `contents: write` + `actions: read` ——
+> `contents: write` 只用于提交 `state/wb_token.enc` 这个密文文件。
 > `daily-cron.yml` 本身不碰任何 Secret（secret 通过 `secrets: inherit` 直传给
-> 被调用的 `daily.yml`），权限同样只有 `contents: read` + `actions: read`。
+> 被调用的 `daily.yml`），权限只有 `contents: read`。
 > 三者彻底隔离。
 
 ---
@@ -251,8 +267,10 @@ GitHub 官方文档写的是**公开仓库**才会因 60 天无活动被自动�
                                    （workflow_call 定时器 / workflow_dispatch 手动 / schedule 兜底）
 .github/workflows/daily-cron.yml   外部定时器专用入口，转调 daily.yml
 .github/workflows/keepalive.yml    每月保活提交，防止定时任务被静默停用
-scripts/wb_daily.py                云端主脚本：签到 + 猫猫 + 推送
-scripts/inject_secrets.py          本机运行：读登录态 → 注入仓库 Secret
+scripts/wb_daily.py                云端主脚本：签到 + 猫猫 + 推送 + 令牌滚动
+scripts/wb_grab_token.py           本机运行：从客户端内存抓令牌 → 写入仓库 Secret
+scripts/inject_secrets.py          已失效（桌面端加密），运行时明确报错并指向上面那个脚本
+state/wb_token.enc                 轮换后的令牌密文（openssl AES-256-CBC，密钥在 Secret）
 ```
 
 ---
