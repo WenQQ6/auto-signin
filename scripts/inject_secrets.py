@@ -85,13 +85,18 @@ def read_credentials(path: str) -> dict:
     rt = auth.get("refreshToken")
     uid = account.get("uid")
 
-    # 新版客户端可能把凭据包成加密信封，本脚本不处理，明确报错而不是静默失败
+    # 新版客户端把凭据包成了加密信封：{"$wbEncrypted":1,"envelope":"..."}（dict）。
+    # 这里必须把 dict 也拦下来 —— 早期版本只判断字符串，遇到 dict 会把整个字典
+    # 当成 token 提交，静默写坏 Secret，直到云端 401 才暴露。
     for name, val in (("accessToken", at), ("refreshToken", rt)):
-        if isinstance(val, str) and val.startswith("$wbEncrypted"):
+        if isinstance(val, dict) or (isinstance(val, str) and val.startswith("$wbEncrypted")):
             raise SystemExit(
-                "%s 是加密信封（$wbEncrypted），本脚本无法直接使用。\n"
-                "请改用仓库自带的 signin.py 思路，或先把桌面端升级/重新登录后重试。" % name
+                "%s 是加密信封（$wbEncrypted），密钥不在磁盘上，本脚本解不开。\n"
+                "请改用：python scripts/wb_grab_token.py --repo <owner/repo> --pat <有 Secrets 写权限的 PAT>\n"
+                "（该脚本从运行中的客户端内存只读抓取令牌，不需要解密。）" % name
             )
+        if val is not None and not isinstance(val, str):
+            raise SystemExit("%s 类型异常（%s），预期字符串。" % (name, type(val).__name__))
 
     if not at:
         raise SystemExit("登录态文件里没有 accessToken，请重新登录 WorkBuddy 桌面端。")
