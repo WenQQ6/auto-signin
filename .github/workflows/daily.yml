@@ -41,10 +41,10 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  # write：续期会轮换 refreshToken，新令牌要加密后提交回仓库，否则 30 天后链断
+  contents: write
   # read：列出本仓库运行记录，供脚本做「今日是否已跑过」去重
-  # write：续期会轮换 refreshToken，新令牌要回写到仓库 Variable，否则 30 天后链断
-  actions: write
+  actions: read
 
 jobs:
   daily:
@@ -73,10 +73,10 @@ jobs:
         env:
           WB_ACCESS_TOKEN: ${{ secrets.WB_ACCESS_TOKEN }}
           WB_REFRESH_TOKEN: ${{ secrets.WB_REFRESH_TOKEN }}
-          # 上一次运行回写的滚动令牌（续期会轮换，必须存下来才能无限续）
-          # 变量不存在时为空，脚本自动回落到上面的 Secret
-          WB_ROLLING_STATE: ${{ vars.WB_ROLLING_STATE }}
-          WB_ROLLING_VAR: WB_ROLLING_STATE
+          # 上一次运行持久化的滚动令牌（AES 加密后提交在仓库里）
+          # 文件或密钥缺失时自动回落到上面的 Secret
+          WB_STATE_FILE: state/wb_token.enc
+          WB_STATE_KEY: ${{ secrets.WB_STATE_KEY }}
           WB_USER_ID: ${{ secrets.WB_USER_ID }}
           # 飞书自定义机器人 webhook（含 token，本身就是敏感值，必须走 Secret）
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
@@ -91,3 +91,19 @@ jobs:
         run: |
           set -euo pipefail
           "$PY" scripts/wb_daily.py
+
+      - name: 提交轮换后的令牌状态
+        # 续期会轮换 refreshToken，必须把新的存下来，否则 30 天后整条链断。
+        # 用 always() 是为了「签到失败但续期成功」时也能存下来；提交失败不改变任务结论。
+        if: always()
+        run: |
+          set -euo pipefail
+          F="state/wb_token.enc"
+          if [ ! -f "$F" ]; then echo "无状态文件，跳过"; exit 0; fi
+          if git diff --quiet -- "$F"; then echo "状态未变化，跳过"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$F"
+          git commit -m "chore: 更新轮换后的令牌状态 [skip ci]"
+          git pull --rebase --autostash origin "${GITHUB_REF_NAME}" || true
+          git push origin "HEAD:${GITHUB_REF_NAME}"
