@@ -33,7 +33,10 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  # 注意：可复用工作流的权限**不能超过调用方**，这里给 read 会把 daily.yml 里
+  # 提交 state/wb_token.enc 的 contents: write 降级掉，导致定时器那条路每天
+  # 都在提交步骤失败、令牌链回写失效。必须与 daily.yml 对齐为 write。
+  contents: write
   # 供被调用的 daily.yml 做「今日是否已跑过」去重查询
   actions: read
 
