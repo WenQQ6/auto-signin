@@ -150,17 +150,92 @@ def unwrap(body: object) -> dict:
 # --------------------------------------------------------------------------
 # 1. 取 token：优先 refreshToken 换新，失败回落到 accessToken
 # --------------------------------------------------------------------------
+def _load_rolling_state() -> dict:
+    """读取上一次运行回写的滚动令牌（存在仓库 Variable 里，JSON 字符串）。"""
+    raw = os.environ.get("WB_ROLLING_STATE", "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        log("  ! WB_ROLLING_STATE 不是合法 JSON，已忽略（回落到 Secret）")
+        return {}
+
+
+def _persist_rolling_state(refresh_token: str, access_token: str) -> str:
+    """把续期拿到的新令牌写回仓库 Variable，供下一次运行使用。
+
+    为什么必须回写：续期接口**会轮换** refreshToken，不保存新的，
+    下次还能靠旧令牌（实测未被立即吊销），但旧令牌的到期时间不会延长，
+    30 天后整条链就断了。回写之后可以无限续下去。
+
+    为什么用 Variable 而不是 Secret：Secret 只能用 PAT 写，Variable 可以用
+    工作流的 GITHUB_TOKEN 写（需要 actions: write），少一份长期凭据。
+    私有仓库里 Variable 只有仓库管理员可见；而能改工作流的人本来就能导出
+    Secret，所以并不新增暴露面。
+
+    失败不致命：旧令牌仍然有效，本次任务照常跑完。
+    """
+    name = os.environ.get("WB_ROLLING_VAR", "").strip()
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if not (name and repo and token):
+        return "跳过（本地运行或未配置滚动变量）"
+
+    body = json.dumps({
+        "rt": refresh_token,
+        "at": access_token,
+        "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    })
+    base = "https://api.github.com/repos/%s/actions/variables" % repo
+    for method, url in (("PATCH", base + "/" + name), ("POST", base)):
+        req = urllib.request.Request(
+            url, data=json.dumps({"name": name, "value": body}).encode(),
+            headers={"Authorization": "Bearer " + token,
+                     "Accept": "application/vnd.github+json",
+                     "X-GitHub-Api-Version": "2022-11-28",
+                     "Content-Type": "application/json",
+                     "User-Agent": USER_AGENT},
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return "%s 成功（HTTP %d）" % (method, r.status)
+        except urllib.error.HTTPError as e:
+            # 变量还不存在时 PATCH 会 404，改用 POST 创建
+            if e.code == 404 and method == "PATCH":
+                continue
+            return "%s 失败（HTTP %d）" % (method, e.code)
+        except Exception as e:
+            return "%s 失败（%s）" % (method, type(e).__name__)
+    return "失败"
+
+
 def resolve_token() -> tuple[str | None, str]:
-    """返回 (token, 来源说明)。不打印任何 token 明文。"""
+    """返回 (token, 来源说明)。不打印任何 token 明文。
+
+    优先级：滚动令牌（上次续期回写）> 仓库 Secret > 直接用的 accessToken。
+    """
+    rolling = _load_rolling_state()
+    rolling_rt = rolling.get("rt") if isinstance(rolling.get("rt"), str) else ""
+    rolling_at = rolling.get("at") if isinstance(rolling.get("at"), str) else ""
+
     refresh_token = os.environ.get("WB_REFRESH_TOKEN", "").strip()
     access_token = os.environ.get("WB_ACCESS_TOKEN", "").strip()
-    register_secret(refresh_token)
-    register_secret(access_token)
+    for value in (rolling_rt, rolling_at, refresh_token, access_token):
+        register_secret(value)
 
-    if refresh_token:
+    candidates: list[tuple[str, str]] = []
+    if rolling_rt:
+        candidates.append((rolling_rt, "滚动 refreshToken"))
+    if refresh_token and refresh_token != rolling_rt:
+        candidates.append((refresh_token, "Secret 里的 refreshToken"))
+
+    for rt, label in candidates:
         code, body = _request(
             "POST", P_TOKEN_REFRESH, payload={},
-            extra_headers={"X-Refresh-Token": refresh_token,
+            extra_headers={"X-Refresh-Token": rt,
                            "X-Auth-Refresh-Source": "plugin"},
             retries=1,
         )
@@ -168,18 +243,18 @@ def resolve_token() -> tuple[str | None, str]:
         new_at = data.get("accessToken")
         if code == 200 and isinstance(new_at, str) and new_at:
             register_secret(new_at)
-            rt = data.get("refreshToken")
-            if isinstance(rt, str):
-                register_secret(rt)
-            return new_at, "refreshToken 续期成功（HTTP 200）"
-        log("  ! refreshToken 续期失败：HTTP %s %s" %
-            (code, redact(str(body)[:200])))
-        if access_token:
-            return access_token, "续期失败，回落到仓库里的 accessToken"
-        return None, "续期失败且没有可用的 accessToken"
+            new_rt = data.get("refreshToken")
+            new_rt = new_rt if isinstance(new_rt, str) and new_rt else rt
+            register_secret(new_rt)
+            saved = _persist_rolling_state(new_rt, new_at)
+            log("  [凭证] 轮换令牌回写：%s" % saved)
+            return new_at, "%s 续期成功（HTTP 200）" % label
+        log("  ! %s 续期失败：HTTP %s %s" %
+            (label, code, redact(str(body)[:200])))
 
-    if access_token:
-        return access_token, "直接使用仓库里的 accessToken（未配置 refreshToken）"
+    for value, label in ((rolling_at, "滚动 accessToken"), (access_token, "Secret 里的 accessToken")):
+        if value:
+            return value, "续期失败，回落到%s" % label
     return None, "环境变量里没有任何凭证"
 
 
