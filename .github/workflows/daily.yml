@@ -42,8 +42,9 @@ concurrency:
 
 permissions:
   contents: read
-  # 只读地列出本仓库的 workflow 运行记录，供脚本做「今日是否已跑过」去重
-  actions: read
+  # read：列出本仓库运行记录，供脚本做「今日是否已跑过」去重
+  # write：续期会轮换 refreshToken，新令牌要回写到仓库 Variable，否则 30 天后链断
+  actions: write
 
 jobs:
   daily:
@@ -72,6 +73,10 @@ jobs:
         env:
           WB_ACCESS_TOKEN: ${{ secrets.WB_ACCESS_TOKEN }}
           WB_REFRESH_TOKEN: ${{ secrets.WB_REFRESH_TOKEN }}
+          # 上一次运行回写的滚动令牌（续期会轮换，必须存下来才能无限续）
+          # 变量不存在时为空，脚本自动回落到上面的 Secret
+          WB_ROLLING_STATE: ${{ vars.WB_ROLLING_STATE }}
+          WB_ROLLING_VAR: WB_ROLLING_STATE
           WB_USER_ID: ${{ secrets.WB_USER_ID }}
           # 飞书自定义机器人 webhook（含 token，本身就是敏感值，必须走 Secret）
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
