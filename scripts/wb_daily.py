@@ -36,6 +36,7 @@ import json
 import os
 import re
 import ssl
+import subprocess
 import sys
 import time
 import urllib.error
@@ -151,65 +152,56 @@ def unwrap(body: object) -> dict:
 # 1. 取 token：优先 refreshToken 换新，失败回落到 accessToken
 # --------------------------------------------------------------------------
 def _load_rolling_state() -> dict:
-    """读取上一次运行回写的滚动令牌（存在仓库 Variable 里，JSON 字符串）。"""
-    raw = os.environ.get("WB_ROLLING_STATE", "").strip()
-    if not raw:
+    """读取上一次运行持久化的滚动令牌（仓库里的加密文件）。"""
+    path = os.environ.get("WB_STATE_FILE", "").strip()
+    key = os.environ.get("WB_STATE_KEY", "").strip()
+    if not (path and key and os.path.exists(path)):
         return {}
     try:
-        data = json.loads(raw)
+        raw = subprocess.run(
+            ["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-pass", "env:WB_STATE_KEY"],
+            input=open(path, "rb").read(), capture_output=True, check=True,
+        ).stdout
+        data = json.loads(raw.decode("utf-8"))
         return data if isinstance(data, dict) else {}
-    except Exception:
-        log("  ! WB_ROLLING_STATE 不是合法 JSON，已忽略（回落到 Secret）")
+    except Exception as e:
+        log("  ! 滚动令牌文件读取失败（%s），回落到 Secret" % type(e).__name__)
         return {}
 
 
 def _persist_rolling_state(refresh_token: str, access_token: str) -> str:
-    """把续期拿到的新令牌写回仓库 Variable，供下一次运行使用。
+    """把续期拿到的新令牌加密后写进仓库文件，供下一次运行使用。
 
-    为什么必须回写：续期接口**会轮换** refreshToken，不保存新的，
-    下次还能靠旧令牌（实测未被立即吊销），但旧令牌的到期时间不会延长，
-    30 天后整条链就断了。回写之后可以无限续下去。
+    为什么必须回写：续期接口**会轮换** refreshToken，不保存新的，下次还能靠
+    旧令牌（实测未被立即吊销），但旧令牌的到期时间不会延长，30 天后链就断了。
 
-    为什么用 Variable 而不是 Secret：Secret 只能用 PAT 写，Variable 可以用
-    工作流的 GITHUB_TOKEN 写（需要 actions: write），少一份长期凭据。
-    私有仓库里 Variable 只有仓库管理员可见；而能改工作流的人本来就能导出
-    Secret，所以并不新增暴露面。
+    为什么用「仓库里的加密文件」：Secret 只能用 PAT 写（PAT 会过期，还要额外
+    保管），Variable 用 GITHUB_TOKEN 写会 403（实测）。提交文件只需 contents:write，
+    用工作流自带的 GITHUB_TOKEN 就够，不需要任何长期凭据。文件用 openssl
+    AES-256-CBC + PBKDF2 加密，密钥单独放在 Secret 里，仓库里只有密文。
 
     失败不致命：旧令牌仍然有效，本次任务照常跑完。
     """
-    name = os.environ.get("WB_ROLLING_VAR", "").strip()
-    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
-    token = os.environ.get("GITHUB_TOKEN", "").strip()
-    if not (name and repo and token):
-        return "跳过（本地运行或未配置滚动变量）"
-
-    body = json.dumps({
+    path = os.environ.get("WB_STATE_FILE", "").strip()
+    key = os.environ.get("WB_STATE_KEY", "").strip()
+    if not (path and key):
+        return "跳过（本地运行或未配置状态密钥）"
+    payload = json.dumps({
         "rt": refresh_token,
         "at": access_token,
         "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    })
-    base = "https://api.github.com/repos/%s/actions/variables" % repo
-    for method, url in (("PATCH", base + "/" + name), ("POST", base)):
-        req = urllib.request.Request(
-            url, data=json.dumps({"name": name, "value": body}).encode(),
-            headers={"Authorization": "Bearer " + token,
-                     "Accept": "application/vnd.github+json",
-                     "X-GitHub-Api-Version": "2022-11-28",
-                     "Content-Type": "application/json",
-                     "User-Agent": USER_AGENT},
-            method=method,
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=20) as r:
-                return "%s 成功（HTTP %d）" % (method, r.status)
-        except urllib.error.HTTPError as e:
-            # 变量还不存在时 PATCH 会 404，改用 POST 创建
-            if e.code == 404 and method == "PATCH":
-                continue
-            return "%s 失败（HTTP %d）" % (method, e.code)
-        except Exception as e:
-            return "%s 失败（%s）" % (method, type(e).__name__)
-    return "失败"
+    }).encode()
+    try:
+        enc = subprocess.run(
+            ["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-salt", "-pass", "env:WB_STATE_KEY"],
+            input=payload, capture_output=True, check=True,
+        ).stdout
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(enc)
+        return "已写入 %s（待工作流提交）" % path
+    except Exception as e:
+        return "失败（%s）" % type(e).__name__
 
 
 def resolve_token() -> tuple[str | None, str]:
@@ -228,7 +220,7 @@ def resolve_token() -> tuple[str | None, str]:
 
     candidates: list[tuple[str, str]] = []
     if rolling_rt:
-        candidates.append((rolling_rt, "滚动 refreshToken"))
+        candidates.append((rolling_rt, "滚动 refreshToken（仓库文件）"))
     if refresh_token and refresh_token != rolling_rt:
         candidates.append((refresh_token, "Secret 里的 refreshToken"))
 
