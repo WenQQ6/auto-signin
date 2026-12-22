@@ -207,9 +207,17 @@ def _persist_rolling_state(refresh_token: str, access_token: str) -> str:
 def resolve_token() -> tuple[str | None, str]:
     """返回 (token, 来源说明)。不打印任何 token 明文。
 
-    优先级：滚动令牌（上次续期回写）> 仓库 Secret > 直接用的 accessToken。
+    为什么默认**不续期**（2026-12-22 起）：
+    续期会轮换 refreshToken，而桌面端手里还握着同一个登录会话的旧令牌。
+    两边各自续期就会触发 Keycloak 的「令牌被复用」检测，把整个令牌家族吊销
+    （实测报错 invalid_grant: refresh token revoked，桌面端也被迫重新登录）。
+    所以云端只用 accessToken（约 28 天有效），由本机定时任务从客户端内存里
+    取新的写进 Secret；除非显式设置 WB_ENABLE_REFRESH=1，否则绝不碰续期接口。
+
+    优先级：滚动状态里的 accessToken > Secret 里的 accessToken。
     """
-    rolling = _load_rolling_state()
+    enable_refresh = os.environ.get("WB_ENABLE_REFRESH", "0").strip() == "1"
+    rolling = _load_rolling_state() if enable_refresh else {}
     rolling_rt = rolling.get("rt") if isinstance(rolling.get("rt"), str) else ""
     rolling_at = rolling.get("at") if isinstance(rolling.get("at"), str) else ""
 
@@ -218,35 +226,38 @@ def resolve_token() -> tuple[str | None, str]:
     for value in (rolling_rt, rolling_at, refresh_token, access_token):
         register_secret(value)
 
-    candidates: list[tuple[str, str]] = []
-    if rolling_rt:
-        candidates.append((rolling_rt, "滚动 refreshToken（仓库文件）"))
-    if refresh_token and refresh_token != rolling_rt:
-        candidates.append((refresh_token, "Secret 里的 refreshToken"))
+    if enable_refresh:
+        candidates: list[tuple[str, str]] = []
+        if rolling_rt:
+            candidates.append((rolling_rt, "滚动 refreshToken（仓库文件）"))
+        if refresh_token and refresh_token != rolling_rt:
+            candidates.append((refresh_token, "Secret 里的 refreshToken"))
 
-    for rt, label in candidates:
-        code, body = _request(
-            "POST", P_TOKEN_REFRESH, payload={},
-            extra_headers={"X-Refresh-Token": rt,
-                           "X-Auth-Refresh-Source": "plugin"},
-            retries=1,
-        )
-        data = unwrap(body)
-        new_at = data.get("accessToken")
-        if code == 200 and isinstance(new_at, str) and new_at:
-            register_secret(new_at)
-            new_rt = data.get("refreshToken")
-            new_rt = new_rt if isinstance(new_rt, str) and new_rt else rt
-            register_secret(new_rt)
-            saved = _persist_rolling_state(new_rt, new_at)
-            log("  [凭证] 轮换令牌回写：%s" % saved)
-            return new_at, "%s 续期成功（HTTP 200）" % label
-        log("  ! %s 续期失败：HTTP %s %s" %
-            (label, code, redact(str(body)[:200])))
+        for rt, label in candidates:
+            code, body = _request(
+                "POST", P_TOKEN_REFRESH, payload={},
+                extra_headers={"X-Refresh-Token": rt,
+                               "X-Auth-Refresh-Source": "plugin"},
+                retries=1,
+            )
+            data = unwrap(body)
+            new_at = data.get("accessToken")
+            if code == 200 and isinstance(new_at, str) and new_at:
+                register_secret(new_at)
+                new_rt = data.get("refreshToken")
+                new_rt = new_rt if isinstance(new_rt, str) and new_rt else rt
+                register_secret(new_rt)
+                saved = _persist_rolling_state(new_rt, new_at)
+                log("  [凭证] 轮换令牌回写：%s" % saved)
+                return new_at, "%s 续期成功（HTTP 200）" % label
+            log("  ! %s 续期失败：HTTP %s %s" %
+                (label, code, redact(str(body)[:200])))
 
     for value, label in ((rolling_at, "滚动 accessToken"), (access_token, "Secret 里的 accessToken")):
         if value:
-            return value, "续期失败，回落到%s" % label
+            if enable_refresh:
+                return value, "续期失败，回落到%s" % label
+            return value, "直接使用 accessToken（未续期，避免与桌面端轮换冲突）"
     return None, "环境变量里没有任何凭证"
 
 
