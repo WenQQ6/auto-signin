@@ -105,30 +105,33 @@ python scripts/wb_grab_token.py --scan-only
 `workbuddy-desktop.info` 和任何明文 token **都不进仓库**（见 `.gitignore`）。
 飞书 webhook 地址同样按敏感值处理：它被登记进脱敏表，日志里只会看到 `<REDACTED>`。
 
-### 2. 令牌续期与自持链（本方案的重点）
+### 2. 令牌策略：云端不续期（2026-12-22 改）
 
-实测（2026-12-14）三点：
+> 12-14 曾让云端每天续期并回写新令牌，结果 12-21 起报
+> `invalid_grant: refresh token revoked`，且桌面端也被迫重新登录。
+> 根因：续期会轮换 refreshToken，而桌面端手里握着同一个会话的旧令牌；
+> 两边各自续期 → Keycloak 判定「令牌被复用」→ 吊销整个令牌家族。
+> **所以云端不能再碰续期接口。**
 
-1. `POST /v2/plugin/auth/token/refresh` 会**轮换** refreshToken，每次返回新的；
-2. 旧令牌**不会立即吊销**（复跑仍 200），所以某次回写失败不会当场把链弄断；
-3. 但旧令牌的**到期时间不会延长** —— 只用一个固定 refreshToken，30 天后必然断。
+现在的规则：
 
-因此每次续期成功后，脚本会把新的一对令牌加密写进 `state/wb_token.enc`：
+- 云端只用 `WB_ACCESS_TOKEN`（有效期约 28 天），**不调续期**；
+  除非显式设置 `WB_ENABLE_REFRESH=1`，否则 `resolve_token()` 不会发续期请求
+- 本机计划任务 `WorkBuddySignin-TokenRefresh` **每天 12:40** 跑一次
+  `wb_grab_token.py --no-refresh`：只从客户端内存读当前 accessToken（**不轮换**）
+  并写入 Secret，因此不会干扰桌面端
+- 以下情况需要手动跑一次同样的命令：客户端超过 28 天没开过、或换了账号
 
+```bash
+# 本地手动补充（客户端保持登录并运行着）
+python scripts/wb_grab_token.py --no-refresh --repo WenQQ6/auto-signin --pat <PAT>
+
+# 想验证但不写 GitHub
+python scripts/wb_grab_token.py --no-refresh --scan-only
 ```
-读取滚动状态（仓库文件） → 用其中的 refreshToken 换新
-        ↓ 失败
-回落到 Secret 里的 refreshToken → 再失败才用 Secret 的 accessToken
-        ↓ 成功
-openssl AES-256-CBC 加密写回 state/wb_token.enc → 工作流用 GITHUB_TOKEN 提交
-```
 
-加密密钥在 `WB_STATE_KEY`，仓库里只有密文（`Salted__` 开头，不含 JWT 明文）。
-工作流只需要自带的 `GITHUB_TOKEN`（`contents: write`）就能提交，
-**不需要额外 PAT**，也就没有「PAT 过期导致链断」的问题。
-
-好处是 **不需要本机常开**，也不影响桌面端已登录的状态；只要每天跑成功一次，链条就无限延续。
-只有客户端长期未登录、或连续 30 天没跑成，才需要重新执行一次 `wb_grab_token.py`。
+> 12-14 那套「续期 + 加密状态文件回写」的代码仍在（`state/wb_token.enc`、`WB_STATE_KEY`），
+> 但默认关闭且状态文件已删除，留作将来有独立会话时再启用。
 
 ---
 
@@ -267,11 +270,13 @@ GitHub 官方文档写的是**公开仓库**才会因 60 天无活动被自动�
                                    （workflow_call 定时器 / workflow_dispatch 手动 / schedule 兜底）
 .github/workflows/daily-cron.yml   外部定时器专用入口，转调 daily.yml
 .github/workflows/keepalive.yml    每月保活提交，防止定时任务被静默停用
-scripts/wb_daily.py                云端主脚本：签到 + 猫猫 + 推送 + 令牌滚动
+scripts/wb_daily.py                云端主脚本：签到 + 猫猫 + 推送
 scripts/wb_grab_token.py           本机运行：从客户端内存抓令牌 → 写入仓库 Secret
+                                   （--no-refresh 只读 accessToken、不轮换）
 scripts/inject_secrets.py          已失效（桌面端加密），运行时明确报错并指向上面那个脚本
-state/wb_token.enc                 轮换后的令牌密文（openssl AES-256-CBC，密钥在 Secret）
 ```
+> 本机计划任务 `WorkBuddySignin-TokenRefresh`（每天 12:40）会自动执行
+> `wb_grab_token.py --no-refresh`，保持 Secret 里的 accessToken 新鲜。
 
 ---
 
