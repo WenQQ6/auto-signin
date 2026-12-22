@@ -226,6 +226,8 @@ def main() -> int:
     ap.add_argument("--pat", default=os.environ.get("GH_PAT", ""))
     ap.add_argument("--dry-run", action="store_true", help="只打印结论，不写 Secrets")
     ap.add_argument("--scan-only", action="store_true", help="只扫描本机并验证有效性")
+    ap.add_argument("--no-refresh", action="store_true",
+                    help="只用内存里的 accessToken，不调续期接口（避免与桌面端抢令牌轮换）")
     ap.add_argument("--budget-mb", type=int, default=1500, help="单进程最多扫描多少 MB")
     args = ap.parse_args()
 
@@ -261,16 +263,17 @@ def main() -> int:
         print("✗ 没有可用令牌。请确认客户端已登录，必要时在客户端里刷新一次。")
         return 3
 
-    # 优先用 refreshToken 换一对最新的；失败再退回现成的 accessToken
+    # 默认优先用 refreshToken 换一对最新的；--no-refresh 或换不到再退回现成的 accessToken
     at = rt = uid = ""
     source = ""
-    for exp, t, c in offline:
-        ok, nat, nrt, note = refresh(t)
-        print(f"  尝试续期 (exp {datetime.datetime.fromtimestamp(exp, CST):%m-%d %H:%M}): {note}")
-        if ok:
-            at, rt, uid = nat, nrt, (c.get("sub") or "")
-            source = "refreshToken 续期"
-            break
+    if not args.no_refresh:
+        for exp, t, c in offline:
+            ok, nat, nrt, note = refresh(t)
+            print(f"  尝试续期 (exp {datetime.datetime.fromtimestamp(exp, CST):%m-%d %H:%M}): {note}")
+            if ok:
+                at, rt, uid = nat, nrt, (c.get("sub") or "")
+                source = "refreshToken 续期"
+                break
     if not at:
         for exp, t, c in access:
             code, _ = http("GET", "/v2/activity/growth/buddy/travel/status",
@@ -278,7 +281,7 @@ def main() -> int:
             print(f"  验证 accessToken (exp {datetime.datetime.fromtimestamp(exp, CST):%m-%d %H:%M}): HTTP {code}")
             if code == 200:
                 at, rt, uid = t, "", (c.get("sub") or "")
-                source = "内存中的 accessToken"
+                source = "内存中的 accessToken" + ("（--no-refresh，未轮换）" if args.no_refresh else "")
                 break
     if not at:
         print("✗ 找到的令牌都无法通过验证。")
